@@ -193,3 +193,337 @@ def test_tool_10_batch_asset_downloader(tmp_path):
     )
     assert res["status"] == "success"
     assert res["successful_downloads"] == 1
+
+
+def test_lead_extractor_mailto_classification_noreply_and_csv_safety(tmp_path):
+    from web_scraping_lead_intel.tools._privacy import csv_safe_cell
+
+    lead_html = """<!DOCTYPE html>
+    <html><body>
+      <a href="mailto:Abdelrahman.Lead@acme.example?subject=Hi">Email Lead</a>
+      <p>Sales: sales&#64;acme.example | Automated: noreply@acme.example</p>
+    </body></html>"""
+    html_file = tmp_path / "leads.html"
+    html_file.write_text(lead_html, encoding="utf-8")
+    csv_out = tmp_path / "leads.csv"
+
+    res = execute_lead_contact_extractor(target=str(html_file), is_file=True, csv_output_path=str(csv_out))
+    assert res["personal_email_count"] == 1
+    assert res["role_email_count"] == 1
+    assert "abdelrahman.lead@acme.example" in res["data"]["personal_emails"]
+    assert "sales@acme.example" in res["data"]["role_emails"]
+    assert "noreply@acme.example" in res["data"]["ignored_noreply"]
+    assert "noreply@acme.example" not in res["data"]["emails"]
+    assert csv_out.is_file()
+    raw_bytes = csv_out.read_bytes()
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")  # UTF-8-SIG for Excel
+    assert csv_safe_cell("=CMD|'/C calc'!A0") == "'=CMD|'/C calc'!A0"
+
+
+def test_batch_asset_downloader_path_traversal_and_scheme_block(tmp_path):
+    dest_dir = tmp_path / "dl"
+    res = execute_batch_asset_downloader(
+        urls=[
+            "javascript:alert(1)",
+            "http://u:secret@203.0.113.55/%2e%2e%5cescape.txt",
+        ],
+        destination_dir=str(dest_dir),
+        timeout=1,
+    )
+    assert res["status"] == "partial_failure"
+    assert res["failed_downloads"] == 2
+    assert not (tmp_path / "escape.txt").exists()
+    http_entry = next(r for r in res["results"] if "REDACTED-IP" in r["url"])
+    assert "[REDACTED-SECRET]" in http_entry["url"]
+    assert "secret" not in http_entry["url"]
+    assert http_entry["filename"] != "../escape.txt"
+
+
+def test_privacy_ipv6_ssrf_guard_and_csv_formula_hygiene():
+    import pytest
+    from web_scraping_lead_intel.tools._privacy import (
+        csv_safe_cell,
+        is_local_ip,
+        sanitize_url_and_ips,
+        validate_external_http_url,
+    )
+
+    assert is_local_ip("::1") is True
+    assert is_local_ip("::ffff:127.0.0.1") is True
+    assert is_local_ip("::ffff:203.0.113.5") is False
+    assert is_local_ip("2001:4860:4860::8888") is False
+
+    raw = (
+        "10:12:45 src=https://tok:pw@203.0.113.9/a "
+        "v6=2001:db8::5 mapped=::ffff:198.51.100.2 local=127.0.0.1/::1 "
+        r"path=C:\Users\nuns\file C:\Users\Public\ok token=sk-test-abcdef1234567890"
+    )
+    once = sanitize_url_and_ips(raw)
+    assert once == sanitize_url_and_ips(once)
+    assert "10:12:45" in once
+    assert "203.0.113.9" not in once
+    assert "2001:db8::5" not in once
+    assert "198.51.100.2" not in once
+    assert "sk-test-abcdef1234567890" not in once
+    assert "C:\\Users\\[REDACTED-USER]" in once
+    assert "C:\\Users\\Public\\ok" in once
+    assert "127.0.0.1" in once
+
+    assert csv_safe_cell(" =CMD|calc\r\nline2") == "' =CMD|calc\nline2"
+
+    for bad_url in (
+        "file:///C:/Windows/win.ini",
+        "http://127.0.0.1:8080/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://example.com/\r\nX-Injected: 1",
+        "https://example.com/%0d%0aX-Injected: 1",
+    ):
+        with pytest.raises(ValueError):
+            validate_external_http_url(bad_url)
+    assert validate_external_http_url("http://127.0.0.1:8080/ok", allow_internal=True).startswith("http://127.0.0.1")
+
+
+def test_meta_seo_deep_jsonld_heading_skip_and_ssrf_block(tmp_path):
+    import pytest
+
+    rich_html = tmp_path / "seo.html"
+    rich_html.write_text(
+        """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <title>أداة تدقيق السيو والأمن السيبراني الاحترافية</title>
+  <meta name="description" content="وصف تعريفي كامل باللغة العربية لتحسين ترتيب البحث وضمان البنية الدلالية.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="index, follow, noindex">
+  <link rel="canonical" href="https://example.com/ar/seo">
+  <meta property="og:title" content="أداة تدقيق السيو">
+  <script type="application/ld+json">{"@graph": [{"@type": "Person"}, {"@type": "SoftwareApplication"}]}</script>
+  <script type="application/ld+json">{broken json</script>
+</head>
+<body>
+  <h1>العنوان الرئيسي</h1>
+  <h3>عنوان فرعي يتخطى h2</h3>
+  <a href="https://ext.example" target="_blank">External Link</a>
+</body>
+</html>""",
+        encoding="utf-8",
+    )
+    res = execute_meta_seo_auditor(target=str(rich_html), is_file=True)
+    audit = res["audit"]
+    assert audit["html_lang"] == "ar"
+    assert audit["html_dir"] == "rtl"
+    assert audit["viewport_present"] is True
+    assert audit["json_ld_types"] == ["Person", "SoftwareApplication"]
+    assert audit["json_ld_invalid_count"] == 1
+    assert audit["heading_skips"] == ["h1->h3"]
+    assert audit["unsafe_blank_links"] == 1
+    assert any("noindex" in i for i in audit["issues"])
+
+    with pytest.raises(ValueError, match="SSRF"):
+        execute_meta_seo_auditor(target="http://169.254.169.254/latest/meta-data/", is_file=False)
+
+
+def test_sitemap_xxe_block_and_robots_crawl_delay(tmp_path):
+    import pytest
+
+    xxe_sitemap = tmp_path / "xxe.xml"
+    xxe_sitemap.write_text(
+        '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///C:/Windows/win.ini">]><urlset><url><loc>&xxe;</loc></url></urlset>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsafe XML"):
+        execute_sitemap_robots_spider(target=str(xxe_sitemap), is_file=True, is_sitemap=True)
+
+    robots = tmp_path / "robots_delay.txt"
+    robots.write_text(
+        "User-agent: Googlebot\nCrawl-delay: 2.5\nDisallow: /private/\nSitemap: https://u:pw@203.0.113.8/sitemap.xml\n",
+        encoding="utf-8",
+    )
+    res = execute_sitemap_robots_spider(target=str(robots), is_file=True)
+    assert res["rules"]["googlebot"]["crawl_delay"] == 2.5
+    assert "203.0.113.8" not in res["sitemaps"][0]
+    assert "[REDACTED-IP]" in res["sitemaps"][0]
+    assert "pw" not in res["sitemaps"][0]
+
+
+def test_privacy_forward_slash_paths_idempotency_and_cloud_metadata_ssrf():
+    import pytest
+    from web_scraping_lead_intel.tools._privacy import (
+        sanitize_url_and_ips,
+        validate_external_http_url,
+    )
+
+    raw = "C:/Users/alice/logs Proxy-Authorization: Basic dXNlcjpwYXNz Basic metadata"
+    sanitized = sanitize_url_and_ips(raw)
+    assert "alice" not in sanitized
+    assert "[REDACTED-USER]" in sanitized
+    assert "dXNlcjpwYXNz" not in sanitized
+    assert "[REDACTED-SECRET]" in sanitized
+    assert "Basic metadata" in sanitized
+    assert sanitize_url_and_ips(sanitized) == sanitized
+    assert "Public" in sanitize_url_and_ips("C:/Users/Public/readme.md")
+
+    for bad_url in (
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.google.internal./latest",
+        "http://metadata.goog/",
+        "http://instance-data/",
+        "http://100.100.100.200/latest/",
+        "http://169.254.169.254/latest/",
+    ):
+        with pytest.raises(ValueError):
+            validate_external_http_url(bad_url)
+
+
+def test_rss_feed_xxe_ssrf_and_output_redaction(tmp_path):
+    import pytest
+    from web_scraping_lead_intel.tools.rss_atom_feed_monitor import (
+        execute_rss_atom_feed_monitor,
+    )
+
+    xxe_file = tmp_path / "xxe.xml"
+    xxe_file.write_text(
+        '<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        "<rss><channel><title>X</title></channel></rss>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="DOCTYPE|ENTITY"):
+        execute_rss_atom_feed_monitor(target=str(xxe_file), is_file=True)
+
+    for ssrf_url in (
+        "http://metadata.google.internal/rss.xml",
+        "http://100.100.100.200/feed.xml",
+        "http://127.0.0.1/feed.xml",
+    ):
+        with pytest.raises(ValueError, match="Blocked"):
+            execute_rss_atom_feed_monitor(target=ssrf_url, is_file=False)
+
+    rss_file = tmp_path / "safe.xml"
+    rss_file.write_text(
+        "<rss version='2.0'><channel>"
+        "<title>Feed C:/Users/bob/feed</title>"
+        "<item>"
+        "<title>Bearer token_secret_99887766</title>"
+        "<link>https://203.0.113.10/news</link>"
+        "<pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate>"
+        "<description>Alert on 203.0.113.10 for C:/Users/bob/report.txt</description>"
+        "</item></channel></rss>",
+        encoding="utf-8",
+    )
+    feed_res = execute_rss_atom_feed_monitor(target=str(rss_file), is_file=True)
+    assert feed_res["status"] == "success"
+    assert "[REDACTED-USER]" in feed_res["feed"]["feed_title"]
+    item = feed_res["feed"]["items"][0]
+    assert "token_secret_99887766" not in item["title"]
+    assert "[REDACTED-SECRET]" in item["title"]
+    assert "203.0.113.10" not in item["link"]
+    assert "[REDACTED-IP]" in item["link"]
+    assert "bob" not in item["summary"]
+
+
+def test_batch_asset_downloader_ssrf_and_crlf_block_keeps_file_uri(tmp_path):
+    from web_scraping_lead_intel.tools.batch_asset_downloader import (
+        execute_batch_asset_downloader,
+    )
+
+    src_file = tmp_path / "valid_asset.txt"
+    src_file.write_text("hello-lead-intel", encoding="utf-8")
+    dest_dir = tmp_path / "downloads"
+
+    res = execute_batch_asset_downloader(
+        urls=[
+            src_file.resolve().as_uri(),
+            "http://metadata.google.internal/secret.txt",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://example.com/a\rb.txt",
+        ],
+        destination_dir=str(dest_dir),
+    )
+    assert res["status"] == "partial_failure"
+    assert res["successful_downloads"] == 1
+    assert res["failed_downloads"] == 3
+    assert (dest_dir / "valid_asset.txt").read_text(encoding="utf-8") == "hello-lead-intel"
+    errors = [r["error"] for r in res["results"] if r["status"] == "failed"]
+    assert any("SSRF" in err for err in errors)
+    assert any("control character" in err for err in errors)
+
+
+def test_privacy_prose_kv_metadata_redirect_and_seo_canonical_mirroring(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import socket
+    import threading
+    import pytest
+    from web_scraping_lead_intel.tools._privacy import sanitize_url_and_ips, validate_external_http_url
+
+    sample = (
+        'X-Goog-Api-Key: goog_9988 Authorization: rawtok444 '
+        'password="qSec!" "client_secret": "sec_12345" ghs_serviceToken1234 '
+        'Basic docs explain Token bucket limits'
+    )
+    scrubbed = sanitize_url_and_ips(sample)
+    assert sanitize_url_and_ips(scrubbed) == scrubbed
+    assert "goog_9988" not in scrubbed
+    assert "Authorization: [REDACTED-SECRET]" in scrubbed
+    assert "rawtok444" not in scrubbed
+    assert 'password="[REDACTED-SECRET]"' in scrubbed
+    assert "qSec!" not in scrubbed
+    assert '"client_secret": "[REDACTED-SECRET]"' in scrubbed
+    assert "sec_12345" not in scrubbed
+    assert "ghs_serviceToken1234" not in scrubbed
+    assert "Basic docs explain Token bucket limits" in scrubbed
+
+    # Cloud IMDS & wildcard targets stay blocked even when allow_internal=True
+    for imds_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://0.0.0.0/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://db.internal/status",
+    ):
+        with pytest.raises(ValueError, match="SSRF"):
+            validate_external_http_url(imds_url, allow_internal=True)
+
+    # 302 redirect to IMDS must be rejected before following
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(ValueError, match="SSRF"):
+            execute_meta_seo_auditor(target=f"http://127.0.0.1:{srv.server_address[1]}/page", allow_internal=True)
+    finally:
+        t.join(timeout=2.0)
+        srv.server_close()
+
+    # Duplicate canonical & unmirrored JSON-LD name claim
+    bad_seo = tmp_path / "dup_canon.html"
+    bad_seo.write_text(
+        """<!DOCTYPE html><html lang="en"><head>
+        <title>Valid Title For Testing SEO Audits</title>
+        <meta name="description" content="Complete description text exceeding fifty characters for clean SEO grading.">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta property="og:title" content="Test">
+        <link rel="canonical" href="https://example.com/a">
+        <link rel="canonical" href="https://example.com/b">
+        <script type="application/ld+json">{"@type": "Person", "name": "Hidden Entity"}</script>
+        </head><body><h1>Main Visible Heading</h1></body></html>""",
+        encoding="utf-8",
+    )
+    res = execute_meta_seo_auditor(target=str(bad_seo), is_file=True)
+    assert res["audit"]["canonical_count"] == 2
+    assert res["audit"]["json_ld_unmirrored"] == ["Hidden Entity"]
+    assert any("Duplicate rel=canonical" in i for i in res["audit"]["issues"])
+    assert any("not mirrored visibly" in i for i in res["audit"]["issues"])
+
+
+
+

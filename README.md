@@ -1,5 +1,9 @@
 # Web Scraping & Lead Intelligence
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-web--scraping--lead--intel-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#web-scraping-lead-intel)
+
 A Python collection of web extraction, link verification, SEO telemetry, and structured semantic intelligence tools.
 
 ## Architecture
@@ -85,7 +89,8 @@ Execute the unit test suite:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#web-scraping-lead-intel`)](https://abdelrahmanabuzed-onepice.github.io/#web-scraping-lead-intel) • [100 Python Automation Arsenal](https://github.com/abdelrahmanabuzed-onepice/100-python-automation-arsenal) • [Data Pipeline Automation](https://github.com/abdelrahmanabuzed-onepice/data-pipeline-automation).
+
+**بالعربية:** أدوات استخراج بيانات الويب وفحص التوافق مع محركات البحث (SEO & JSON-LD) وتنظيف قوائم التواصل وحماية الصادرات الجدولية CSV مع منع SSRF وحجب العناوين العامة.

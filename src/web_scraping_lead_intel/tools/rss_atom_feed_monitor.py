@@ -1,16 +1,28 @@
 """RSS 2.0 and Atom XML syndication feed polling monitor and publication notifier."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
+from web_scraping_lead_intel.tools._privacy import (
+    sanitize_url_and_ips,
+    validate_external_http_url,
+)
+
+_UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
 
 def _parse_feed(xml_text: str) -> Dict[str, Any]:
     """Parse RSS or Atom XML string and extract feed channel and item entries."""
+    if _UNSAFE_XML_DECL_RE.search(xml_text):
+        raise ValueError("Unsafe XML DOCTYPE/ENTITY declaration rejected.")
     # Remove XML namespaces to simplify ElementTree tag lookups
     cleaned = re.sub(r' xmlns(:[a-zA-Z0-9_-]+)?="[^"]+"', "", xml_text)
     root = ET.fromstring(cleaned)
@@ -32,10 +44,10 @@ def _parse_feed(xml_text: str) -> Dict[str, Any]:
             published = entry.findtext("published") or entry.findtext("updated") or ""
             summary = entry.findtext("summary") or entry.findtext("content") or ""
             items.append({
-                "title": title.strip(),
-                "link": link.strip(),
+                "title": sanitize_url_and_ips(title.strip()),
+                "link": sanitize_url_and_ips(link.strip()),
                 "published": published.strip(),
-                "summary": summary.strip(),
+                "summary": sanitize_url_and_ips(summary.strip()),
             })
     else:
         # RSS feed
@@ -48,10 +60,10 @@ def _parse_feed(xml_text: str) -> Dict[str, Any]:
                 pubDate = itm.findtext("pubDate") or ""
                 desc = itm.findtext("description") or ""
                 items.append({
-                    "title": title.strip(),
-                    "link": link.strip(),
+                    "title": sanitize_url_and_ips(title.strip()),
+                    "link": sanitize_url_and_ips(link.strip()),
                     "published": pubDate.strip(),
-                    "summary": desc.strip(),
+                    "summary": sanitize_url_and_ips(desc.strip()),
                 })
 
     return {
@@ -86,21 +98,24 @@ def execute_rss_atom_feed_monitor(
             xml_text = f.read()
     else:
         import urllib.request
+        safe_url = validate_external_http_url(target)
         req = urllib.request.Request(
-            target,
+            safe_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        tls_ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=15, context=tls_ctx) as resp:
             xml_text = resp.read().decode("utf-8", errors="replace")
 
     feed_data = _parse_feed(xml_text)
+    feed_data["feed_title"] = sanitize_url_and_ips(str(feed_data.get("feed_title", "")))
     if max_items and len(feed_data["items"]) > max_items:
         feed_data["items"] = feed_data["items"][:max_items]
         feed_data["item_count"] = len(feed_data["items"])
 
     result = {
         "status": "success",
-        "target": target,
+        "target": sanitize_url_and_ips(target),
         "feed": feed_data,
     }
 

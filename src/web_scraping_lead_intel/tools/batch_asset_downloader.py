@@ -1,14 +1,44 @@
-"""Concurrent batch asset downloader with SHA-256 integrity verification and partial resume."""
+"""Concurrent batch asset downloader with path traversal containment and SHA-256 verification."""
+
+from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import hashlib
-import json
+import logging
 import os
+import re
+import ssl
 import sys
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from web_scraping_lead_intel.tools._privacy import (
+    sanitize_url_and_ips,
+    validate_external_http_url,
+)
+
+logger = logging.getLogger(__name__)
+
+_ALLOWED_SCHEMES = {"http", "https", "file"}
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _safe_destination_file(url: str, destination_dir: str) -> Path:
+    """Resolve a sanitized filename strictly confined inside destination_dir."""
+    parsed = urllib.parse.urlparse(url)
+    raw_name = urllib.parse.unquote(parsed.path or "").replace("\\", "/").split("/")[-1]
+    clean_name = _UNSAFE_FILENAME_RE.sub("_", raw_name).strip(". ")
+    if not clean_name or clean_name in {".", ".."}:
+        clean_name = "downloaded_asset"
+
+    dest_root = Path(destination_dir).resolve()
+    candidate = (dest_root / clean_name).resolve()
+    if candidate.parent != dest_root:
+        raise ValueError(f"Unsafe filename resolves outside destination directory: {clean_name}")
+    return candidate
 
 
 def _download_asset(
@@ -17,22 +47,76 @@ def _download_asset(
     expected_hash: Optional[str] = None,
     timeout: int = 20,
 ) -> Dict[str, Any]:
-    """Download single asset URL to directory with hash verification."""
-    parsed = urllib.parse.urlparse(url)
-    filename = os.path.basename(parsed.path) or "downloaded_asset"
-    target_path = os.path.join(destination_dir, filename)
+    """Download single asset URL to directory with scheme, containment, and hash checks."""
+    safe_url = sanitize_url_and_ips(url)
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        return {
+            "url": safe_url,
+            "filename": "",
+            "path": "",
+            "bytes_downloaded": 0,
+            "sha256": None,
+            "verified": False,
+            "status": "failed",
+            "error": "Unsafe control character in URL.",
+        }
 
-    existing_bytes = 0
-    if os.path.exists(target_path):
-        existing_bytes = os.path.getsize(target_path)
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        return {
+            "url": safe_url,
+            "filename": "",
+            "path": "",
+            "bytes_downloaded": 0,
+            "sha256": None,
+            "verified": False,
+            "status": "failed",
+            "error": f"Unsupported or unsafe URL scheme: {parsed.scheme}",
+        }
+
+    if scheme in {"http", "https"}:
+        try:
+            validate_external_http_url(url)
+        except ValueError as exc:
+            return {
+                "url": safe_url,
+                "filename": "",
+                "path": "",
+                "bytes_downloaded": 0,
+                "sha256": None,
+                "verified": False,
+                "status": "failed",
+                "error": sanitize_url_and_ips(str(exc)),
+            }
+
+    try:
+        target_file = _safe_destination_file(url, destination_dir)
+    except ValueError as exc:
+        return {
+            "url": safe_url,
+            "filename": "",
+            "path": "",
+            "bytes_downloaded": 0,
+            "sha256": None,
+            "verified": False,
+            "status": "failed",
+            "error": str(exc),
+        }
+
+    target_path = str(target_file)
+    filename = target_file.name
+    existing_bytes = target_file.stat().st_size if target_file.exists() else 0
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"}
-    if existing_bytes > 0:
+    if existing_bytes > 0 and parsed.scheme.lower() in {"http", "https"}:
         headers["Range"] = f"bytes={existing_bytes}-"
 
     req = urllib.request.Request(url, headers=headers)
+    ssl_ctx = ssl.create_default_context() if parsed.scheme.lower() == "https" else None
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
             status = resp.getcode()
             mode = "ab" if status == 206 else "wb"
             with open(target_path, mode) as out_f:
@@ -42,7 +126,6 @@ def _download_asset(
                         break
                     out_f.write(chunk)
 
-        # Compute SHA-256
         sha256 = hashlib.sha256()
         with open(target_path, "rb") as f:
             for b in iter(lambda: f.read(65536), b""):
@@ -54,25 +137,27 @@ def _download_asset(
             hash_verified = actual_hash.lower() == expected_hash.lower()
 
         return {
-            "url": url,
+            "url": safe_url,
             "filename": filename,
             "path": target_path,
             "bytes_downloaded": os.path.getsize(target_path),
             "sha256": actual_hash,
             "verified": hash_verified,
             "status": "success",
-            "error": None,
+            "error": None if hash_verified else "SHA-256 integrity mismatch",
         }
     except Exception as ex:
+        safe_err = sanitize_url_and_ips(str(ex))
+        logger.warning("Download failed for %s: %s", safe_url, safe_err)
         return {
-            "url": url,
+            "url": safe_url,
             "filename": filename,
             "path": target_path,
             "bytes_downloaded": existing_bytes,
             "sha256": None,
             "verified": False,
             "status": "failed",
-            "error": str(ex),
+            "error": safe_err,
         }
 
 
@@ -83,23 +168,12 @@ def execute_batch_asset_downloader(
     expected_hashes: Optional[Dict[str, str]] = None,
     timeout: int = 20,
 ) -> Dict[str, Any]:
-    """Execute concurrent batch download of media assets.
-
-    Args:
-        urls: List of asset URLs to retrieve.
-        destination_dir: Target directory for file storage.
-        max_workers: Concurrency worker thread count.
-        expected_hashes: Optional mapping from URL to expected SHA-256 hash.
-        timeout: Socket timeout seconds.
-
-    Returns:
-        Structured batch execution report.
-    """
+    """Execute concurrent batch download of media assets."""
     os.makedirs(destination_dir, exist_ok=True)
     expected_hashes = expected_hashes or {}
 
     results: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
         future_map = {
             executor.submit(_download_asset, u, destination_dir, expected_hashes.get(u), timeout): u
             for u in urls
@@ -143,7 +217,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_workers=args.workers,
             timeout=args.timeout,
         )
-        print(f"Downloaded {res['successful_downloads']}/{res['total_requested']} assets to {res['destination_directory']}")
+        print(
+            f"Downloaded {res['successful_downloads']}/{res['total_requested']} assets to "
+            f"{res['destination_directory']}"
+        )
         return 0
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")

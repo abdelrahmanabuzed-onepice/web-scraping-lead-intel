@@ -1,18 +1,29 @@
 """Robots.txt rule parser and XML sitemap URL enumeration spider."""
 
+from __future__ import annotations
+
 import argparse
 import json
+import logging
 import os
 import re
+import ssl
 import sys
-import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
+
+from web_scraping_lead_intel.tools._privacy import (
+    sanitize_url_and_ips,
+    validate_external_http_url,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_robots_txt(content: str) -> Dict[str, Any]:
     """Parse robots.txt rules and extract Disallow, Allow, Crawl-delay, and Sitemaps."""
-    user_agents: Dict[str, Dict[str, List[str]]] = {}
+    user_agents: Dict[str, Dict[str, Any]] = {}
     sitemaps: List[str] = []
     current_agent = "*"
 
@@ -20,7 +31,6 @@ def _parse_robots_txt(content: str) -> Dict[str, Any]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-
         if ":" not in line:
             continue
 
@@ -30,40 +40,44 @@ def _parse_robots_txt(content: str) -> Dict[str, Any]:
 
         if key == "user-agent":
             current_agent = val.lower()
-            if current_agent not in user_agents:
-                user_agents[current_agent] = {"disallow": [], "allow": []}
+            user_agents.setdefault(current_agent, {"disallow": [], "allow": [], "crawl_delay": None})
         elif key == "disallow":
-            if current_agent not in user_agents:
-                user_agents[current_agent] = {"disallow": [], "allow": []}
+            user_agents.setdefault(current_agent, {"disallow": [], "allow": [], "crawl_delay": None})
             if val:
                 user_agents[current_agent]["disallow"].append(val)
         elif key == "allow":
-            if current_agent not in user_agents:
-                user_agents[current_agent] = {"disallow": [], "allow": []}
+            user_agents.setdefault(current_agent, {"disallow": [], "allow": [], "crawl_delay": None})
             if val:
                 user_agents[current_agent]["allow"].append(val)
+        elif key == "crawl-delay":
+            user_agents.setdefault(current_agent, {"disallow": [], "allow": [], "crawl_delay": None})
+            try:
+                user_agents[current_agent]["crawl_delay"] = float(val)
+            except ValueError:
+                user_agents[current_agent]["crawl_delay"] = val
         elif key == "sitemap":
-            sitemaps.append(val)
+            sitemaps.append(sanitize_url_and_ips(val))
 
     return {
         "user_agents": user_agents,
-        "sitemaps": list(set(sitemaps)),
+        "sitemaps": sorted(set(sitemaps)),
     }
 
 
 def _parse_sitemap_xml(xml_content: str) -> List[Dict[str, str]]:
-    """Parse sitemap XML and extract URL locations, lastmod, and priority."""
-    urls = []
-    # Strip default XML namespaces for simpler ElementTree querying
+    """Parse sitemap XML safely (blocking XXE/DTD) and extract URL locations."""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_content, flags=re.IGNORECASE):
+        raise ValueError("Unsafe XML sitemap blocked: <!DOCTYPE / <!ENTITY declarations are not allowed.")
+
+    urls: List[Dict[str, str]] = []
     xml_cleaned = re.sub(r' xmlns="[^"]+"', "", xml_content, count=1)
     try:
         root = ET.fromstring(xml_cleaned)
-        # Check if sitemapindex or urlset
         if root.tag.endswith("sitemapindex"):
             for sm in root.findall(".//sitemap"):
                 loc = sm.findtext("loc")
                 if loc:
-                    urls.append({"loc": loc.strip(), "type": "sitemap_index"})
+                    urls.append({"loc": sanitize_url_and_ips(loc.strip()), "type": "sitemap_index"})
         else:
             for u in root.findall(".//url"):
                 loc = u.findtext("loc")
@@ -71,15 +85,15 @@ def _parse_sitemap_xml(xml_content: str) -> List[Dict[str, str]]:
                 priority = u.findtext("priority") or ""
                 if loc:
                     urls.append({
-                        "loc": loc.strip(),
+                        "loc": sanitize_url_and_ips(loc.strip()),
                         "lastmod": lastmod.strip(),
                         "priority": priority.strip(),
                         "type": "url",
                     })
-    except Exception:
-        # Fallback regex extraction if XML malformed
+    except ET.ParseError as exc:
+        logger.debug("Malformed sitemap XML, falling back to tag extraction: %s", exc)
         for match in re.finditer(r"<loc>(.*?)</loc>", xml_content, flags=re.IGNORECASE):
-            urls.append({"loc": match.group(1).strip(), "type": "url"})
+            urls.append({"loc": sanitize_url_and_ips(match.group(1).strip()), "type": "url"})
 
     return urls
 
@@ -89,40 +103,33 @@ def execute_sitemap_robots_spider(
     is_file: bool = False,
     is_sitemap: bool = False,
     output_path: Optional[str] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Inspect robots.txt or parse sitemap XML to discover crawlable routes.
-
-    Args:
-        target: Target URL or local file path.
-        is_file: Treat target as local file path.
-        is_sitemap: Explicitly treat input content as XML sitemap rather than robots.txt.
-        output_path: Optional destination to write JSON discovery report.
-
-    Returns:
-        Structured dictionary listing rules and indexed URLs.
-    """
+    """Inspect robots.txt or parse sitemap XML safely to discover crawlable routes."""
     if is_file or os.path.isfile(target):
         if not os.path.isfile(target):
             raise FileNotFoundError(f"Local file not found: {target}")
         with open(target, mode="r", encoding="utf-8", errors="replace") as f:
             content = f.read()
+        safe_target = sanitize_url_and_ips(target)
     else:
-        import urllib.request
+        validated_url = validate_external_http_url(target, allow_internal=allow_internal)
+        ctx = ssl.create_default_context()
         req = urllib.request.Request(
-            target,
+            validated_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
             content = resp.read().decode("utf-8", errors="replace")
+        safe_target = sanitize_url_and_ips(validated_url)
 
-    # Determine if sitemap or robots
     looks_like_xml = "<urlset" in content.lower() or "<sitemapindex" in content.lower() or is_sitemap
 
     if looks_like_xml:
         sitemap_urls = _parse_sitemap_xml(content)
-        result = {
+        result: Dict[str, Any] = {
             "status": "success",
-            "target": target,
+            "target": safe_target,
             "type": "sitemap_xml",
             "urls_count": len(sitemap_urls),
             "urls": sitemap_urls,
@@ -131,7 +138,7 @@ def execute_sitemap_robots_spider(
         robots_info = _parse_robots_txt(content)
         result = {
             "status": "success",
-            "target": target,
+            "target": safe_target,
             "type": "robots_txt",
             "rules": robots_info["user_agents"],
             "sitemaps": robots_info["sitemaps"],
@@ -153,29 +160,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", "-t", required=True, help="Web URL or local file path")
     parser.add_argument("--file", "-f", action="store_true", help="Explicitly treat target as a local file")
     parser.add_argument("--sitemap", action="store_true", help="Treat target explicitly as an XML sitemap")
+    parser.add_argument("--allow-internal", action="store_true", help="Allow scanning localhost/private targets.")
     parser.add_argument("--output", "-o", help="Path to write JSON discovery output")
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """Main CLI entrypoint."""
+    """CLI entry point for standalone execution."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    try:
-        res = execute_sitemap_robots_spider(
-            target=args.target,
-            is_file=args.file,
-            is_sitemap=args.sitemap,
-            output_path=args.output,
-        )
-        if res["type"] == "sitemap_xml":
-            print(f"Extracted {res['urls_count']} URLs from XML sitemap")
-        else:
-            print(f"Parsed robots.txt: {len(res['rules'])} agent rules, {len(res['sitemaps'])} sitemaps detected")
-        return 0
-    except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 1
+    res = execute_sitemap_robots_spider(
+        target=args.target,
+        is_file=args.file,
+        is_sitemap=args.sitemap,
+        output_path=args.output,
+        allow_internal=args.allow_internal,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
