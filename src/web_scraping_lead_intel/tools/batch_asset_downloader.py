@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
+    make_safe_redirect_handler,
     sanitize_url_and_ips,
     validate_external_http_url,
 )
@@ -46,6 +47,7 @@ def _download_asset(
     destination_dir: str,
     expected_hash: Optional[str] = None,
     timeout: int = 20,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Download single asset URL to directory with scheme, containment, and hash checks."""
     safe_url = sanitize_url_and_ips(url)
@@ -77,7 +79,7 @@ def _download_asset(
 
     if scheme in {"http", "https"}:
         try:
-            validate_external_http_url(url)
+            validate_external_http_url(url, allow_internal=allow_internal)
         except ValueError as exc:
             return {
                 "url": safe_url,
@@ -113,10 +115,18 @@ def _download_asset(
         headers["Range"] = f"bytes={existing_bytes}-"
 
     req = urllib.request.Request(url, headers=headers)
-    ssl_ctx = ssl.create_default_context() if parsed.scheme.lower() == "https" else None
+    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+        if scheme in {"http", "https"}:
+            opener = urllib.request.build_opener(
+                make_safe_redirect_handler(allow_internal=allow_internal),
+                urllib.request.HTTPSHandler(context=ssl_ctx),
+            )
+            cm = opener.open(req, timeout=timeout)
+        else:
+            cm = urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+        with cm as resp:
             status = resp.getcode()
             mode = "ab" if status == 206 else "wb"
             with open(target_path, mode) as out_f:
@@ -167,6 +177,7 @@ def execute_batch_asset_downloader(
     max_workers: int = 4,
     expected_hashes: Optional[Dict[str, str]] = None,
     timeout: int = 20,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Execute concurrent batch download of media assets."""
     os.makedirs(destination_dir, exist_ok=True)
@@ -175,7 +186,7 @@ def execute_batch_asset_downloader(
     results: List[Dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
         future_map = {
-            executor.submit(_download_asset, u, destination_dir, expected_hashes.get(u), timeout): u
+            executor.submit(_download_asset, u, destination_dir, expected_hashes.get(u), timeout, allow_internal): u
             for u in urls
         }
         for future in concurrent.futures.as_completed(future_map):

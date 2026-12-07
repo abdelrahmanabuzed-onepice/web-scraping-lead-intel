@@ -525,5 +525,86 @@ def test_privacy_prose_kv_metadata_redirect_and_seo_canonical_mirroring(tmp_path
     assert any("not mirrored visibly" in i for i in res["audit"]["issues"])
 
 
+def test_schema_dom_downloader_redirect_ssrf_and_linux_home_privacy(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import pytest
+    from web_scraping_lead_intel.tools._privacy import is_local_ip, sanitize_url_and_ips, validate_external_http_url
+    from web_scraping_lead_intel.tools.batch_asset_downloader import execute_batch_asset_downloader
+    from web_scraping_lead_intel.tools.dom_content_scraper import execute_dom_content_scraper
+    from web_scraping_lead_intel.tools.schema_org_microdata_extractor import execute_schema_org_microdata_extractor
 
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+
+    cleaned = sanitize_url_and_ips(
+        "bind=http://0.0.0.0:8080/ok path=/home/abdelrahman/leads "
+        "refresh_token=rt_8899 secret_key=sk_1122 sk-proj-short123456 AIza1234567890abcdef 203.0.113.5"
+    )
+    assert cleaned == sanitize_url_and_ips(cleaned)
+    assert "http://0.0.0.0:8080/ok" in cleaned
+    assert "/home/[REDACTED-USER]/leads" in cleaned
+    assert "abdelrahman" not in cleaned
+    assert "203.0.113.5" not in cleaned
+    for leaked in ("rt_8899", "sk_1122", "sk-proj-short123456", "AIza1234567890abcdef"):
+        assert leaked not in cleaned
+
+    for resv in ("https://svc.onion/a", "http://bad.localdomain/", "http://box.home.arpa/"):
+        with pytest.raises(ValueError, match="SSRF|Blocked"):
+            validate_external_http_url(resv)
+
+    # schema_org and dom_scraper block file:///etc/passwd, metadata IMDS, and 127.0.0.1 by default
+    for ssrf_tgt in ("file:///etc/passwd", "http://169.254.169.254/latest/", "http://127.0.0.1:8080/"):
+        with pytest.raises(ValueError):
+            execute_schema_org_microdata_extractor(target=ssrf_tgt, is_file=False)
+        with pytest.raises(ValueError):
+            execute_dom_content_scraper(target=ssrf_tgt, selector="h1", is_file=False, delay_seconds=0)
+
+    # Loopback HTTP server returning 302 redirect to cloud IMDS must be rejected by batch_asset_downloader & schema_org
+    class _RedirectToIMDS(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectToIMDS)
+    t1 = threading.Thread(target=srv.handle_request, daemon=True)
+    t1.start()
+    try:
+        dl = execute_batch_asset_downloader(
+            urls=[f"http://127.0.0.1:{srv.server_address[1]}/asset.txt"],
+            destination_dir=str(tmp_path / "dl"),
+            allow_internal=True,
+        )
+        assert dl["status"] == "partial_failure"
+        assert dl["failed_downloads"] == 1
+        assert "SSRF" in dl["results"][0]["error"]
+    finally:
+        srv.server_close()
+        t1.join(timeout=2.0)
+
+    srv2 = HTTPServer(("127.0.0.1", 0), _RedirectToIMDS)
+    t2 = threading.Thread(target=srv2.handle_request, daemon=True)
+    t2.start()
+    try:
+        with pytest.raises(Exception, match="SSRF"):
+            execute_schema_org_microdata_extractor(
+                target=f"http://127.0.0.1:{srv2.server_address[1]}/page",
+                is_file=False,
+                allow_internal=True,
+            )
+    finally:
+        t2.join(timeout=2.0)
+        srv2.server_close()
+
+    # Local Arabic HTML file scrubs user profile from target path cleanly
+    ar_html = tmp_path / "C_Users_test.html"
+    ar_html.write_text('<html><body><h1>مرحبا</h1><script type="application/ld+json">[{"@type":"Person","name":"عبدالرحمن"},]</script></body></html>', encoding="utf-8")
+    dom_ok = execute_dom_content_scraper(target=str(ar_html), selector="h1", is_file=True)
+    assert dom_ok["matches"] == ["مرحبا"]
+    sch_ok = execute_schema_org_microdata_extractor(target=str(ar_html), is_file=True)
+    assert sch_ok["data"]["json_ld_schemas"][0]["name"] == "عبدالرحمن"
 

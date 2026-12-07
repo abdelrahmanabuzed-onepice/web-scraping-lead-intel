@@ -1,4 +1,6 @@
-"""Configurable DOM content scraper using CSS selectors with retry and rate-limiting controls."""
+"""Configurable DOM content scraper using CSS selectors with SSRF protection, retry, and rate-limiting."""
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -7,6 +9,12 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 from bs4 import BeautifulSoup
+
+from web_scraping_lead_intel.tools._privacy import (
+    safe_fetch_bytes,
+    sanitize_url_and_ips,
+    validate_external_http_url,
+)
 
 
 def execute_dom_content_scraper(
@@ -17,41 +25,34 @@ def execute_dom_content_scraper(
     retries: int = 2,
     delay_seconds: float = 0.5,
     output_path: Optional[str] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Scrape text or attribute values matching specified CSS selectors.
-
-    Args:
-        target: Web URL or local HTML file path.
-        selector: CSS selector expression (e.g. 'div.article-body p', 'h1.title').
-        attribute: Optional HTML attribute to extract instead of inner text (e.g. 'href', 'src').
-        is_file: Treat target as local file.
-        retries: Number of retry attempts on network failures.
-        delay_seconds: Inter-request pacing interval.
-        output_path: Optional destination to write JSON output.
-
-    Returns:
-        Structured dictionary listing extracted match elements.
-    """
+    """Scrape text or attribute values matching specified CSS selectors safely."""
     html_text = ""
 
     if is_file or os.path.isfile(target):
         if not os.path.isfile(target):
-            raise FileNotFoundError(f"Local file not found: {target}")
+            raise FileNotFoundError(sanitize_url_and_ips(f"Local file not found: {target}"))
         with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read()
+            html_text = f.read(4 * 1024 * 1024)
     else:
-        import urllib.request
-        last_error = None
-        for attempt in range(retries + 1):
+        validate_external_http_url(target, allow_internal=allow_internal)
+        max_attempts = min(max(0, int(retries)), 5) + 1
+        last_error: Optional[Exception] = None
+        for attempt in range(max_attempts):
             try:
-                time.sleep(delay_seconds)
-                req = urllib.request.Request(
+                if attempt > 0 or delay_seconds > 0:
+                    time.sleep(max(0.0, float(delay_seconds)))
+                raw_bytes = safe_fetch_bytes(
                     target,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
+                    timeout=15.0,
+                    allow_internal=allow_internal,
+                    max_bytes=2 * 1024 * 1024,
                 )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    html_text = resp.read().decode("utf-8", errors="replace")
+                html_text = raw_bytes.decode("utf-8", errors="replace")
                 break
+            except ValueError:
+                raise
             except Exception as ex:
                 last_error = ex
         if not html_text and last_error:
@@ -73,7 +74,7 @@ def execute_dom_content_scraper(
 
     result = {
         "status": "success",
-        "target": target,
+        "target": sanitize_url_and_ips(target),
         "selector": selector,
         "attribute": attribute,
         "matches_count": len(matches),
@@ -83,7 +84,7 @@ def execute_dom_content_scraper(
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 

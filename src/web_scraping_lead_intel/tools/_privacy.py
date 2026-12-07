@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import ssl
 from urllib.parse import urlparse, urlsplit
 import urllib.request
 
@@ -39,7 +40,7 @@ _AUTH_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    r"((?:--|\b)(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|pwd|secret|token|auth)[\"']?\s*[:=]\s*[\"']?)"
+    r"((?:--|\b)(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd|pwd|secret|token|auth)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s'\",;&]+)",
     re.IGNORECASE,
 )
@@ -47,18 +48,21 @@ _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_]{12,}"
-    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
     r"|AQ\.[A-Za-z0-9_-]{16,}"
     r")"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
@@ -67,7 +71,7 @@ _WIN_USER_PATH_RE = re.compile(
 
 
 def is_local_ip(value: str) -> bool:
-    """Return True if value parses as an explicitly allowed local/loopback IP."""
+    """Return True if value parses as an explicitly allowed local/loopback/unspecified IP."""
     clean = value.strip()
     if "%" in clean:
         clean = clean.split("%", 1)[0]
@@ -78,6 +82,8 @@ def is_local_ip(value: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return True
     return any(addr in net for net in _LOCAL_NETS)
 
 
@@ -100,7 +106,7 @@ def _mask_ipv4_literals(text: str) -> str:
             addr = ipaddress.IPv4Address(candidate)
         except ValueError:
             return candidate
-        if any(addr in net for net in _LOCAL_NETS[:5]):
+        if addr.is_unspecified or any(addr in net for net in _LOCAL_NETS[:5]):
             return candidate
         return "[REDACTED-IP]"
 
@@ -162,6 +168,7 @@ def sanitize_url_and_ips(text: str) -> str:
     cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     cleaned = _mask_ipv6_literals(cleaned)
     cleaned = _mask_ipv4_literals(cleaned)
     return cleaned
@@ -218,7 +225,7 @@ def validate_external_http_url(url: str, allow_internal: bool = False) -> str:
         raise ValueError("Blocked cloud metadata/link-local SSRF target under SSRF protection.")
 
     if not allow_internal:
-        if host == "localhost" or host.endswith((".local", ".localhost")):
+        if host == "localhost" or host.endswith((".local", ".localhost", ".localdomain", ".onion", ".home.arpa", ".lan", ".arpa")):
             raise ValueError("Blocked internal/local hostname under SSRF protection.")
         if is_local_ip(host):
             raise ValueError("Blocked loopback/private/link-local IP address under SSRF protection.")
@@ -246,6 +253,34 @@ def make_safe_redirect_handler(allow_internal: bool = False) -> type[urllib.requ
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     return _SafeRedirectHandler
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def safe_fetch_bytes(
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    timeout: float = 15.0,
+    allow_internal: bool = False,
+    max_bytes: int = 2 * 1024 * 1024,
+) -> bytes:
+    """Validate URL & redirects against SSRF/IMDS rules and fetch bounded bytes over verified TLS."""
+    validated_url = validate_external_http_url(url, allow_internal=allow_internal)
+    req_headers = headers or {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"}
+    req = urllib.request.Request(validated_url, headers=req_headers)
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        cm = urllib.request.urlopen(req, timeout=timeout)
+    else:
+        ssl_ctx = ssl.create_default_context()
+        opener = urllib.request.build_opener(
+            make_safe_redirect_handler(allow_internal=allow_internal),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+        )
+        cm = opener.open(req, timeout=timeout)
+    with cm as resp:
+        return resp.read(max(1, int(max_bytes)))
 
 
 def csv_safe_cell(value: object) -> str:

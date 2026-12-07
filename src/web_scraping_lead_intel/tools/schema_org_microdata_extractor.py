@@ -1,11 +1,15 @@
 """Schema.org structured data, JSON-LD, and Microdata semantic entity extractor."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
+
+from web_scraping_lead_intel.tools._privacy import safe_fetch_bytes, sanitize_url_and_ips
 
 
 def _extract_schemas(html_text: str) -> Dict[str, Any]:
@@ -32,7 +36,11 @@ def _extract_schemas(html_text: str) -> Dict[str, Any]:
             # Attempt to clean trailing commas
             cleaned = re.sub(r",\s*([\]\}])", r"\1", raw_str)
             try:
-                json_ld_blocks.append(json.loads(cleaned))
+                parsed_clean = json.loads(cleaned)
+                if isinstance(parsed_clean, list):
+                    json_ld_blocks.extend(parsed_clean)
+                else:
+                    json_ld_blocks.append(parsed_clean)
             except Exception:
                 pass
 
@@ -58,43 +66,35 @@ def execute_schema_org_microdata_extractor(
     target: str,
     is_file: bool = False,
     output_path: Optional[str] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Extract structured Schema.org semantic data from URL or HTML document.
-
-    Args:
-        target: Target URL or HTML file path.
-        is_file: Treat target as local file path.
-        output_path: Optional destination to write JSON output.
-
-    Returns:
-        Structured dictionary listing discovered schemas.
-    """
+    """Extract structured Schema.org semantic data from SSRF-guarded URL or HTML document."""
     if is_file or os.path.isfile(target):
         if not os.path.isfile(target):
-            raise FileNotFoundError(f"Local file not found: {target}")
+            raise FileNotFoundError(sanitize_url_and_ips(f"Local file not found: {target}"))
         with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read()
+            html_text = f.read(4 * 1024 * 1024)
     else:
-        import urllib.request
-        req = urllib.request.Request(
+        raw_bytes = safe_fetch_bytes(
             target,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html_text = resp.read().decode("utf-8", errors="replace")
+        html_text = raw_bytes.decode("utf-8", errors="replace")
 
     schema_data = _extract_schemas(html_text)
 
     result = {
         "status": "success",
-        "target": target,
+        "target": sanitize_url_and_ips(target),
         "data": schema_data,
     }
 
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 
