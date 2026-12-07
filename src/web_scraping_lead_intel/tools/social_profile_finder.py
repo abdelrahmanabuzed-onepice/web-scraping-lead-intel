@@ -1,5 +1,7 @@
 """Corporate website social media profile finder and brand presence scanner."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -7,6 +9,8 @@ import re
 import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional
+
+from web_scraping_lead_intel.tools._privacy import safe_fetch_bytes, sanitize_url_and_ips
 
 PLATFORM_PATTERNS = {
     "linkedin": re.compile(r"https?://(?:www\.)?linkedin\.com/(?:company|in)/[a-zA-Z0-9_-]+", re.I),
@@ -47,38 +51,30 @@ def execute_social_profile_finder(
     target: str,
     is_file: bool = False,
     output_path: Optional[str] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Discover company social network profiles linked across web pages.
-
-    Args:
-        target: Target URL or HTML file.
-        is_file: Treat target as local filesystem path.
-        output_path: Optional destination to write JSON discovery report.
-
-    Returns:
-        Structured dictionary listing verified profile handles.
-    """
+    """Discover company social network profiles linked across SSRF-guarded URL or HTML file."""
     if is_file or os.path.isfile(target):
         if not os.path.isfile(target):
-            raise FileNotFoundError(f"Target file not found: {target}")
+            raise FileNotFoundError(sanitize_url_and_ips(f"Target file not found: {target}"))
         with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read()
+            html_text = f.read(4 * 1024 * 1024)
         base_url = "http://localhost/"
     else:
-        import urllib.request
-        req = urllib.request.Request(
+        raw_bytes = safe_fetch_bytes(
             target,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html_text = resp.read().decode("utf-8", errors="replace")
+        html_text = raw_bytes.decode("utf-8", errors="replace")
         base_url = target
 
     profiles = _extract_profiles(html_text, base_url=base_url)
 
     result = {
         "status": "success",
-        "target": target,
+        "target": sanitize_url_and_ips(target),
         "platforms_detected": len(profiles),
         "total_profiles_found": sum(len(v) for v in profiles.values()),
         "profiles": profiles,
@@ -118,7 +114,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  {plat}: {', '.join(links)}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

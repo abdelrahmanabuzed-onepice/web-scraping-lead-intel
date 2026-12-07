@@ -1,15 +1,27 @@
 """Concurrent hyperlink health auditor detecting dead links, 404 responses, and redirect chains."""
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
+
+from web_scraping_lead_intel.tools._privacy import (
+    make_safe_redirect_handler,
+    safe_fetch_bytes,
+    sanitize_url_and_ips,
+    validate_external_http_url,
+)
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 
 def _extract_links_from_html(html_text: str, base_url: str) -> List[str]:
@@ -26,56 +38,81 @@ def _extract_links_from_html(html_text: str, base_url: str) -> List[str]:
     return sorted(list(links))
 
 
-def _check_single_url(url: str, timeout: int = 5) -> Dict[str, Any]:
-    """Audit single URL response status and redirect destinations."""
+def _check_single_url(url: str, timeout: int = 5, allow_internal: bool = False) -> Dict[str, Any]:
+    """Audit single URL response status and redirect destinations with SSRF protection."""
+    safe_url = sanitize_url_and_ips(url)
+    try:
+        validated = validate_external_http_url(url, allow_internal=allow_internal)
+    except ValueError as exc:
+        return {
+            "url": safe_url,
+            "status_code": 0,
+            "alive": False,
+            "final_url": safe_url,
+            "redirected": False,
+            "error": sanitize_url_and_ips(str(exc)),
+        }
+
+    def _open_req(req: urllib.request.Request):
+        if urllib.request.urlopen is _ORIG_URLOPEN:
+            ssl_ctx = ssl.create_default_context()
+            opener = urllib.request.build_opener(
+                make_safe_redirect_handler(allow_internal=allow_internal),
+                urllib.request.HTTPSHandler(context=ssl_ctx),
+            )
+            return opener.open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
+
     req = urllib.request.Request(
-        url,
+        validated,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
         method="HEAD",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_req(req) as resp:
+            final_safe = sanitize_url_and_ips(resp.geturl())
             return {
-                "url": url,
+                "url": safe_url,
                 "status_code": resp.getcode(),
                 "alive": 200 <= resp.getcode() < 400,
-                "final_url": resp.geturl(),
-                "redirected": resp.geturl() != url,
+                "final_url": final_safe,
+                "redirected": resp.geturl() != validated,
                 "error": None,
             }
     except urllib.error.HTTPError as err:
         return {
-            "url": url,
+            "url": safe_url,
             "status_code": err.code,
             "alive": False,
-            "final_url": url,
+            "final_url": safe_url,
             "redirected": False,
-            "error": f"HTTP {err.code}: {err.reason}",
+            "error": sanitize_url_and_ips(f"HTTP {err.code}: {err.reason}"),
         }
-    except Exception as ex:
+    except Exception:
         # Fallback to GET in case server blocks HEAD
         try:
             req_get = urllib.request.Request(
-                url,
+                validated,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
             )
-            with urllib.request.urlopen(req_get, timeout=timeout) as resp:
+            with _open_req(req_get) as resp:
+                final_safe = sanitize_url_and_ips(resp.geturl())
                 return {
-                    "url": url,
+                    "url": safe_url,
                     "status_code": resp.getcode(),
                     "alive": 200 <= resp.getcode() < 400,
-                    "final_url": resp.geturl(),
-                    "redirected": resp.geturl() != url,
+                    "final_url": final_safe,
+                    "redirected": resp.geturl() != validated,
                     "error": None,
                 }
         except Exception as ex2:
             return {
-                "url": url,
+                "url": safe_url,
                 "status_code": 0,
                 "alive": False,
-                "final_url": url,
+                "final_url": safe_url,
                 "redirected": False,
-                "error": str(ex2),
+                "error": sanitize_url_and_ips(str(ex2)),
             }
 
 
@@ -86,43 +123,34 @@ def execute_broken_link_checker(
     timeout: int = 5,
     output_path: Optional[str] = None,
     link_list: Optional[List[str]] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Scan and verify accessibility of embedded or provided links.
-
-    Args:
-        target: Target URL or HTML file to crawl links from.
-        is_file: Treat target as local file.
-        max_workers: Concurrent thread pool size.
-        timeout: Socket request timeout in seconds.
-        output_path: Optional destination to write JSON audit report.
-        link_list: Optional direct list of URLs to verify (skips page extraction).
-
-    Returns:
-        Structured audit report with dead and healthy link metrics.
-    """
+    """Scan and verify accessibility of embedded or provided links safely."""
     if link_list:
-        urls_to_check = link_list
+        urls_to_check = list(link_list)
     else:
         if is_file or os.path.isfile(target):
             if not os.path.isfile(target):
-                raise FileNotFoundError(f"Local file not found: {target}")
+                raise FileNotFoundError(sanitize_url_and_ips(f"Local file not found: {target}"))
             with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-                html_text = f.read()
+                html_text = f.read(4 * 1024 * 1024)
             base_url = "http://localhost/"
         else:
-            req = urllib.request.Request(
+            raw_bytes = safe_fetch_bytes(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
+                timeout=float(timeout),
+                allow_internal=allow_internal,
+                max_bytes=2 * 1024 * 1024,
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                html_text = resp.read().decode("utf-8", errors="replace")
+            html_text = raw_bytes.decode("utf-8", errors="replace")
             base_url = target
 
         urls_to_check = _extract_links_from_html(html_text, base_url)
 
+    workers = max(1, min(int(max_workers), 32))
     results: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_map = {executor.submit(_check_single_url, u, timeout): u for u in urls_to_check}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {executor.submit(_check_single_url, u, timeout, allow_internal): u for u in urls_to_check}
         for future in concurrent.futures.as_completed(future_map):
             results.append(future.result())
 
@@ -131,7 +159,7 @@ def execute_broken_link_checker(
 
     summary = {
         "status": "success",
-        "target": target,
+        "target": sanitize_url_and_ips(target),
         "total_links_checked": len(results),
         "healthy_count": len(healthy),
         "broken_count": len(broken),
@@ -175,7 +203,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Checked {res['total_links_checked']} links: {res['healthy_count']} healthy, {res['broken_count']} broken")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

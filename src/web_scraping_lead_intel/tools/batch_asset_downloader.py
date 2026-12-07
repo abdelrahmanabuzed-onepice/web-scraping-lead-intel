@@ -51,7 +51,8 @@ def _download_asset(
 ) -> Dict[str, Any]:
     """Download single asset URL to directory with scheme, containment, and hash checks."""
     safe_url = sanitize_url_and_ips(url)
-    if any(ch in url for ch in ("\r", "\n", "\x00")):
+    low_url = (url or "").lower()
+    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_url or "%0a" in low_url or "%00" in low_url:
         return {
             "url": safe_url,
             "filename": "",
@@ -149,7 +150,7 @@ def _download_asset(
         return {
             "url": safe_url,
             "filename": filename,
-            "path": target_path,
+            "path": sanitize_url_and_ips(target_path),
             "bytes_downloaded": os.path.getsize(target_path),
             "sha256": actual_hash,
             "verified": hash_verified,
@@ -162,7 +163,7 @@ def _download_asset(
         return {
             "url": safe_url,
             "filename": filename,
-            "path": target_path,
+            "path": sanitize_url_and_ips(target_path),
             "bytes_downloaded": existing_bytes,
             "sha256": None,
             "verified": False,
@@ -197,7 +198,7 @@ def execute_batch_asset_downloader(
 
     return {
         "status": "success" if not failed else "partial_failure",
-        "destination_directory": destination_dir,
+        "destination_directory": sanitize_url_and_ips(destination_dir),
         "total_requested": len(urls),
         "successful_downloads": len(successful),
         "failed_downloads": len(failed),
@@ -234,7 +235,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

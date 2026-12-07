@@ -14,7 +14,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from web_scraping_lead_intel.tools._privacy import csv_safe_cell, sanitize_url_and_ips
+from web_scraping_lead_intel.tools._privacy import (
+    csv_safe_cell,
+    safe_fetch_bytes,
+    sanitize_url_and_ips,
+)
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 PHONE_REGEX = re.compile(r"(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}")
@@ -132,29 +136,30 @@ def execute_lead_contact_extractor(
     is_file: bool = False,
     output_path: Optional[str] = None,
     csv_output_path: Optional[str] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Extract business contact details from web URL or local HTML file."""
+    """Extract business contact details from SSRF-guarded web URL or local HTML file."""
     html_content = ""
     base_url = ""
     file_mode = is_file or os.path.isfile(target)
 
     if file_mode:
         if not os.path.isfile(target):
-            raise FileNotFoundError(f"Local file target not found: {target}")
+            raise FileNotFoundError(sanitize_url_and_ips(f"Local file target not found: {target}"))
         with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_content = f.read()
+            html_content = f.read(4 * 1024 * 1024)
     else:
-        req = urllib.request.Request(
+        raw_bytes = safe_fetch_bytes(
             target,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
         )
-        ssl_ctx = ssl.create_default_context() if target.lower().startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-            html_content = resp.read().decode("utf-8", errors="replace")
+        html_content = raw_bytes.decode("utf-8", errors="replace")
         base_url = target
 
     extracted = _extract_from_html(html_content, base_url=base_url)
-    safe_target = target if file_mode else sanitize_url_and_ips(target)
+    safe_target = sanitize_url_and_ips(target)
 
     result = {
         "status": "success",
@@ -209,7 +214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

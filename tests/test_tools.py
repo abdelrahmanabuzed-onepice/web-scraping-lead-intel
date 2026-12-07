@@ -608,3 +608,99 @@ def test_schema_dom_downloader_redirect_ssrf_and_linux_home_privacy(tmp_path):
     sch_ok = execute_schema_org_microdata_extractor(target=str(ar_html), is_file=True)
     assert sch_ok["data"]["json_ld_schemas"][0]["name"] == "عبدالرحمن"
 
+
+def test_cycle_239_privacy_ssrf_and_redaction_across_lead_social_broken_and_snapshot(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import pytest
+    from web_scraping_lead_intel.tools._privacy import (
+        csv_safe_cell,
+        sanitize_url_and_ips,
+    )
+
+    # 1. Privacy fixes: dot-extension IPv4 redaction, 5-octet preservation, private_key, 12-char AQ/SG, ';' & malformed port
+    raw = (
+        r"[--private-key priv_99] auth=AQ.Abcdef123456 sg=SG.Abcdef123456 f=lead_203.0.113.5.csv "
+        r"badport=https://u:pw@203.0.113.9:99999/x oid=1.2.3.4.5 "
+        r"PATH=C:\Users\abdelrahman\dl;C:\Users\<USER>\ok;/home/abdelrahman/dl;/home/<USER>/ok"
+    )
+    cleaned = sanitize_url_and_ips(raw)
+    assert sanitize_url_and_ips(cleaned) == cleaned
+    for leaked in ("priv_99", "AQ.Abcdef123456", "SG.Abcdef123456", "203.0.113.5", "203.0.113.9", "pw", "abdelrahman"):
+        assert leaked not in cleaned
+    assert r"--private-key [REDACTED-SECRET]" in cleaned
+    assert "[REDACTED-IP].csv" in cleaned
+    assert "oid=1.2.3.4.5" in cleaned
+    assert r"C:\Users\[REDACTED-USER]\dl;C:\Users\<USER>\ok" in cleaned
+    assert "/home/[REDACTED-USER]/dl;/home/<USER>/ok" in cleaned
+    assert csv_safe_cell("\v=1+1") == "'\v=1+1"
+
+    # 2. SSRF blocking across lead_contact_extractor, social_profile_finder, broken_link_checker, headless_page_snapshotter
+    for ssrf_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://127.0.0.1:8080/internal",
+        "file:///etc/passwd",
+        "http://svc.onion/",
+    ):
+        with pytest.raises(ValueError):
+            execute_lead_contact_extractor(target=ssrf_url, is_file=False)
+        with pytest.raises(ValueError):
+            execute_social_profile_finder(target=ssrf_url, is_file=False)
+        with pytest.raises(ValueError):
+            execute_broken_link_checker(target=ssrf_url, is_file=False)
+
+    for snap_bad in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/internal",
+        "javascript:alert(1)",
+        "https://example.com/%0d%0a",
+    ):
+        with pytest.raises(ValueError):
+            execute_headless_page_snapshotter(target=snap_bad, output_html_path=str(tmp_path / "snap.html"))
+
+    # 3. 302 Redirect -> IMDS blocked inside lead_contact_extractor and broken_link_checker
+    class _RedirectToIMDS(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.do_HEAD()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectToIMDS)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(Exception, match="SSRF"):
+            execute_lead_contact_extractor(target=f"http://127.0.0.1:{port}/leads", allow_internal=True)
+    finally:
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # 4. broken_link_checker blocks metadata links cleanly & clamps max_workers=0
+    bl_res = execute_broken_link_checker(
+        target="https://example.com/203.0.113.5",
+        link_list=["http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"],
+        max_workers=0,
+        timeout=1,
+    )
+    assert bl_res["broken_count"] == 2
+    assert "203.0.113.5" not in bl_res["target"]
+    assert all("SSRF" in (item["error"] or "") or "scheme" in (item["error"] or "").lower() for item in bl_res["broken_links"])
+
+    # 5. batch_asset_downloader blocks %0d%0a and sanitizes destination_directory & path
+    dl_res = execute_batch_asset_downloader(
+        urls=["https://example.com/ok%0d%0a.txt"],
+        destination_dir=str(tmp_path / "dl_203.0.113.5"),
+    )
+    assert dl_res["failed_downloads"] == 1
+    assert "203.0.113.5" not in dl_res["destination_directory"]
+    assert "[REDACTED-IP]" in dl_res["destination_directory"]
+
+
