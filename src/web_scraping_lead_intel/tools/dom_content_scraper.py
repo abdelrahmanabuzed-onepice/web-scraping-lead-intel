@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -11,9 +12,12 @@ from typing import Any, Dict, List, Optional
 from bs4 import BeautifulSoup
 
 from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    read_safe_local_bytes,
     safe_fetch_bytes,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_output_path,
 )
 
 
@@ -28,13 +32,26 @@ def execute_dom_content_scraper(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Scrape text or attribute values matching specified CSS selectors safely."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError("selector must be a non-empty string.")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("retries must be a non-negative integer.")
+    if (
+        isinstance(delay_seconds, bool)
+        or not isinstance(delay_seconds, (int, float))
+        or not math.isfinite(delay_seconds)
+        or delay_seconds < 0
+    ):
+        raise ValueError("delay_seconds must be a non-negative finite number.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
+
     html_text = ""
 
     if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(sanitize_url_and_ips(f"Local file not found: {target}"))
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read(4 * 1024 * 1024)
+        html_text = read_safe_local_bytes(target, label="target file").decode("utf-8", errors="replace")
     else:
         validate_external_http_url(target, allow_internal=allow_internal)
         max_attempts = min(max(0, int(retries)), 5) + 1
@@ -82,9 +99,12 @@ def execute_dom_content_scraper(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
@@ -119,7 +139,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Extracted {res['matches_count']} matches for selector '{res['selector']}' from {res['target']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

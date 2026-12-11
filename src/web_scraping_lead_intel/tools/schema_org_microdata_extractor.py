@@ -9,7 +9,13 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
-from web_scraping_lead_intel.tools._privacy import safe_fetch_bytes, sanitize_url_and_ips
+from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    read_safe_local_bytes,
+    safe_fetch_bytes,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 
 def _extract_schemas(html_text: str) -> Dict[str, Any]:
@@ -69,11 +75,12 @@ def execute_schema_org_microdata_extractor(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Extract structured Schema.org semantic data from SSRF-guarded URL or HTML document."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
     if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(sanitize_url_and_ips(f"Local file not found: {target}"))
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read(4 * 1024 * 1024)
+        html_text = read_safe_local_bytes(target, label="local file").decode("utf-8", errors="replace")
     else:
         raw_bytes = safe_fetch_bytes(
             target,
@@ -92,9 +99,12 @@ def execute_schema_org_microdata_extractor(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
@@ -124,7 +134,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Extracted {data['json_ld_count']} JSON-LD entities and {len(data['microdata_types'])} Microdata types")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

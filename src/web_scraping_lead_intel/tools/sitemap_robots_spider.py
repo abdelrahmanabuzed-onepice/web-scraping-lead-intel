@@ -7,15 +7,17 @@ import json
 import logging
 import os
 import re
-import ssl
 import sys
-import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    read_safe_local_bytes,
+    safe_fetch_bytes,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_output_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,23 +68,22 @@ def _parse_robots_txt(content: str) -> Dict[str, Any]:
 
 def _parse_sitemap_xml(xml_content: str) -> List[Dict[str, str]]:
     """Parse sitemap XML safely (blocking XXE/DTD) and extract URL locations."""
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_content, flags=re.IGNORECASE):
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", xml_content, flags=re.IGNORECASE):
         raise ValueError("Unsafe XML sitemap blocked: <!DOCTYPE / <!ENTITY declarations are not allowed.")
 
     urls: List[Dict[str, str]] = []
-    xml_cleaned = re.sub(r' xmlns="[^"]+"', "", xml_content, count=1)
     try:
-        root = ET.fromstring(xml_cleaned)
+        root = ET.fromstring(xml_content.strip())
         if root.tag.endswith("sitemapindex"):
-            for sm in root.findall(".//sitemap"):
-                loc = sm.findtext("loc")
+            for sm in root.findall(".//{*}sitemap"):
+                loc = sm.findtext("{*}loc")
                 if loc:
                     urls.append({"loc": sanitize_url_and_ips(loc.strip()), "type": "sitemap_index"})
         else:
-            for u in root.findall(".//url"):
-                loc = u.findtext("loc")
-                lastmod = u.findtext("lastmod") or ""
-                priority = u.findtext("priority") or ""
+            for u in root.findall(".//{*}url"):
+                loc = u.findtext("{*}loc")
+                lastmod = u.findtext("{*}lastmod") or ""
+                priority = u.findtext("{*}priority") or ""
                 if loc:
                     urls.append({
                         "loc": sanitize_url_and_ips(loc.strip()),
@@ -106,21 +107,21 @@ def execute_sitemap_robots_spider(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Inspect robots.txt or parse sitemap XML safely to discover crawlable routes."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
     if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(f"Local file not found: {target}")
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = read_safe_local_bytes(target, label="local file").decode("utf-8-sig", errors="replace").lstrip("\ufeff")
         safe_target = sanitize_url_and_ips(target)
     else:
         validated_url = validate_external_http_url(target, allow_internal=allow_internal)
-        ctx = ssl.create_default_context()
-        req = urllib.request.Request(
+        content = safe_fetch_bytes(
             validated_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
-            content = resp.read().decode("utf-8", errors="replace")
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
+        ).decode("utf-8-sig", errors="replace").lstrip("\ufeff")
         safe_target = sanitize_url_and_ips(validated_url)
 
     looks_like_xml = "<urlset" in content.lower() or "<sitemapindex" in content.lower() or is_sitemap
@@ -145,9 +146,12 @@ def execute_sitemap_robots_spider(
         }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
@@ -169,15 +173,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     """CLI entry point for standalone execution."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_sitemap_robots_spider(
-        target=args.target,
-        is_file=args.file,
-        is_sitemap=args.sitemap,
-        output_path=args.output,
-        allow_internal=args.allow_internal,
-    )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    try:
+        res = execute_sitemap_robots_spider(
+            target=args.target,
+            is_file=args.file,
+            is_sitemap=args.sitemap,
+            output_path=args.output,
+            allow_internal=args.allow_internal,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":

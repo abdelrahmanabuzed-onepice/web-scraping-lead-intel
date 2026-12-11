@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import hmac
 import logging
+import math
 import os
 import re
 import ssl
+import stat
 import sys
 import urllib.parse
 import urllib.request
@@ -16,15 +19,26 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
+    has_control_or_encoded_ctl,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
     make_safe_redirect_handler,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_output_dir,
+    validate_safe_output_path,
+    verify_open_regular_fd,
 )
 
 logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = {"http", "https", "file"}
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
 
 
 def _safe_destination_file(url: str, destination_dir: str) -> Path:
@@ -34,6 +48,9 @@ def _safe_destination_file(url: str, destination_dir: str) -> Path:
     clean_name = _UNSAFE_FILENAME_RE.sub("_", raw_name).strip(". ")
     if not clean_name or clean_name in {".", ".."}:
         clean_name = "downloaded_asset"
+    stem = clean_name.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        clean_name = f"_{clean_name}"
 
     dest_root = Path(destination_dir).resolve()
     candidate = (dest_root / clean_name).resolve()
@@ -50,9 +67,8 @@ def _download_asset(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Download single asset URL to directory with scheme, containment, and hash checks."""
-    safe_url = sanitize_url_and_ips(url)
-    low_url = (url or "").lower()
-    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_url or "%0a" in low_url or "%00" in low_url:
+    safe_url = sanitize_url_and_ips(url if isinstance(url, str) else "")
+    if not isinstance(url, str) or has_control_or_encoded_ctl(url):
         return {
             "url": safe_url,
             "filename": "",
@@ -64,7 +80,7 @@ def _download_asset(
             "error": "Unsafe control character in URL.",
         }
 
-    parsed = urllib.parse.urlparse(url)
+    parsed = urllib.parse.urlparse(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
         return {
@@ -78,9 +94,10 @@ def _download_asset(
             "error": f"Unsupported or unsafe URL scheme: {parsed.scheme}",
         }
 
+    request_url = parsed.geturl()
     if scheme in {"http", "https"}:
         try:
-            validate_external_http_url(url, allow_internal=allow_internal)
+            request_url = validate_external_http_url(url, allow_internal=allow_internal)
         except ValueError as exc:
             return {
                 "url": safe_url,
@@ -94,7 +111,8 @@ def _download_asset(
             }
 
     try:
-        target_file = _safe_destination_file(url, destination_dir)
+        target_file = _safe_destination_file(request_url, destination_dir)
+        validate_safe_output_path(str(target_file), label="asset destination file")
     except ValueError as exc:
         return {
             "url": safe_url,
@@ -104,7 +122,19 @@ def _download_asset(
             "sha256": None,
             "verified": False,
             "status": "failed",
-            "error": str(exc),
+            "error": sanitize_url_and_ips(str(exc)),
+        }
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        return {
+            "url": safe_url,
+            "filename": "",
+            "path": "",
+            "bytes_downloaded": 0,
+            "sha256": None,
+            "verified": False,
+            "status": "failed",
+            "error": "timeout must be a positive finite number.",
         }
 
     target_path = str(target_file)
@@ -115,10 +145,18 @@ def _download_asset(
     if existing_bytes > 0 and parsed.scheme.lower() in {"http", "https"}:
         headers["Range"] = f"bytes={existing_bytes}-"
 
-    req = urllib.request.Request(url, headers=headers)
+    req = urllib.request.Request(request_url, headers=headers)
     ssl_ctx = ssl.create_default_context() if scheme == "https" else None
 
     try:
+        if scheme == "file":
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                raise ValueError("Remote UNC/host file:// URLs are blocked to prevent SMB credential leakage.")
+            local_src = urllib.request.url2pathname(parsed.path or "")
+            if local_src.startswith("\\\\"):
+                raise ValueError("UNC network file:// paths are blocked to prevent SMB credential leakage.")
+            if is_symlink_or_reparse(local_src) or has_symlink_or_reparse_ancestor(local_src):
+                raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse file source: {local_src}"))
         if scheme in {"http", "https"}:
             opener = urllib.request.build_opener(
                 make_safe_redirect_handler(allow_internal=allow_internal),
@@ -130,22 +168,44 @@ def _download_asset(
         with cm as resp:
             status = resp.getcode()
             mode = "ab" if status == 206 else "wb"
-            with open(target_path, mode) as out_f:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
+            max_download_bytes = 50 * 1024 * 1024
+            written = existing_bytes if status == 206 else 0
+            try:
+                if is_symlink_or_reparse(target_path) or has_symlink_or_reparse_ancestor(target_path):
+                    raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse asset destination: {target_path}"))
+                with open(target_path, mode) as out_f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_download_bytes:
+                            raise ValueError(f"Asset exceeds maximum download cap ({max_download_bytes} bytes).")
+                        out_f.write(chunk)
+            except BaseException:
+                if mode == "wb" and os.path.exists(target_path):
+                    try:
+                        os.unlink(target_path)
+                    except OSError:
+                        pass
+                raise
 
         sha256 = hashlib.sha256()
+        if is_symlink_or_reparse(target_path) or has_symlink_or_reparse_ancestor(target_path):
+            raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse asset destination: {target_path}"))
+        pre_hash_stat = os.lstat(target_path)
+        pre_mode = getattr(pre_hash_stat, "st_mode", 0)
+        if pre_mode and not stat.S_ISREG(pre_mode):
+            raise ValueError(sanitize_url_and_ips(f"Refusing non-regular downloaded asset: {target_path}"))
         with open(target_path, "rb") as f:
+            verify_open_regular_fd(f, pre_hash_stat, target_path, label="downloaded asset")
             for b in iter(lambda: f.read(65536), b""):
                 sha256.update(b)
         actual_hash = sha256.hexdigest()
 
         hash_verified = True
         if expected_hash:
-            hash_verified = actual_hash.lower() == expected_hash.lower()
+            hash_verified = hmac.compare_digest(actual_hash.lower(), expected_hash.lower())
 
         return {
             "url": safe_url,
@@ -181,11 +241,14 @@ def execute_batch_asset_downloader(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Execute concurrent batch download of media assets."""
-    os.makedirs(destination_dir, exist_ok=True)
+    if not isinstance(urls, (list, tuple)):
+        raise ValueError("urls must be a list or tuple of URLs.")
+    validate_safe_output_dir(destination_dir, label="destination directory")
     expected_hashes = expected_hashes or {}
 
     results: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+    workers = min(max(1, 1 if isinstance(max_workers, bool) else int(max_workers)), 32)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(_download_asset, u, destination_dir, expected_hashes.get(u), timeout, allow_internal): u
             for u in urls

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import urllib.parse
@@ -10,9 +11,16 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    has_control_or_encoded_ctl,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_local_bytes,
     safe_fetch_bytes,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_local_file,
+    validate_safe_output_path,
 )
 
 
@@ -24,15 +32,29 @@ def execute_headless_page_snapshotter(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Capture full DOM structure snapshot cleanly with SSRF protection on HTTP(S) targets."""
-    raw_target = (target or "").strip()
-    low_target = raw_target.lower()
-    if any(ch in (target or "") for ch in ("\r", "\n", "\x00")) or "%0d" in low_target or "%0a" in low_target or "%00" in low_target:
-        raise ValueError("Target URL must not contain CR/LF/NUL control characters.")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number.")
+    if not isinstance(target, str) or has_control_or_encoded_ctl(target):
+        raise ValueError("Target URL must not contain control characters (CR/LF/TAB/NUL).")
+    validate_safe_output_path(output_html_path, label="output_html_path")
+    if screenshot_path is not None:
+        validate_safe_output_path(screenshot_path, label="screenshot_path")
+    raw_target = target.strip()
 
-    parsed_scheme = urllib.parse.urlsplit(raw_target).scheme.lower()
+    parsed_target = urllib.parse.urlsplit(raw_target)
+    parsed_scheme = parsed_target.scheme.lower()
     if parsed_scheme in ("http", "https"):
         validate_external_http_url(raw_target, allow_internal=allow_internal)
-    elif parsed_scheme != "file":
+    elif parsed_scheme == "file":
+        if parsed_target.netloc and parsed_target.netloc.lower() != "localhost":
+            raise ValueError("Remote UNC/host file:// URLs are blocked to prevent SMB credential leakage.")
+        local_src = urllib.request.url2pathname(parsed_target.path or "")
+        if local_src.startswith("\\\\"):
+            raise ValueError("UNC network file:// paths are blocked to prevent SMB credential leakage.")
+        if is_symlink_or_reparse(local_src) or has_symlink_or_reparse_ancestor(local_src):
+            raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse file source: {local_src}"))
+        validate_safe_local_file(local_src, label="file target")
+    else:
         raise ValueError(f"Unsupported URL scheme '{parsed_scheme or 'empty'}'; only http/https/file allowed.")
 
     engine_used = "http_stream"
@@ -49,6 +71,7 @@ def execute_headless_page_snapshotter(
             html_content = page.content()
             if screenshot_path:
                 os.makedirs(os.path.dirname(os.path.abspath(screenshot_path)) or ".", exist_ok=True)
+                validate_safe_output_path(screenshot_path, label="screenshot_path")
                 page.screenshot(path=screenshot_path)
                 screenshot_captured = True
             browser.close()
@@ -62,17 +85,14 @@ def execute_headless_page_snapshotter(
                 max_bytes=4 * 1024 * 1024,
             ).decode("utf-8", errors="replace")
         else:
-            req = urllib.request.Request(
-                raw_target,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                html_content = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+            html_content = read_safe_local_bytes(
+                local_src,
+                label="file target",
+                max_bytes=4 * 1024 * 1024,
+            ).decode("utf-8", errors="replace")
         engine_used = "http_fallback"
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_html_path)) or ".", exist_ok=True)
-    with open(output_html_path, "w", encoding="utf-8") as out_f:
-        out_f.write(html_content)
+    atomic_write_text(output_html_path, html_content, encoding="utf-8", newline="")
 
     return {
         "status": "success",

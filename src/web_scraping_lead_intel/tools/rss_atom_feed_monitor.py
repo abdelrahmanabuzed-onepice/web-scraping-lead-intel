@@ -6,26 +6,43 @@ import argparse
 import json
 import os
 import re
-import ssl
 import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    read_safe_local_bytes,
+    safe_fetch_bytes,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_output_path,
 )
 
-_UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_UNSAFE_XML_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", re.IGNORECASE)
 
 
 def _parse_feed(xml_text: str) -> Dict[str, Any]:
-    """Parse RSS or Atom XML string and extract feed channel and item entries."""
+    """Parse RSS or Atom XML string safely across default and prefixed XML namespaces."""
+    if not isinstance(xml_text, str) or "\x00" in xml_text:
+        raise ValueError("Unsafe NUL byte in XML feed rejected.")
     if _UNSAFE_XML_DECL_RE.search(xml_text):
         raise ValueError("Unsafe XML DOCTYPE/ENTITY declaration rejected.")
-    # Remove XML namespaces to simplify ElementTree tag lookups
-    cleaned = re.sub(r' xmlns(:[a-zA-Z0-9_-]+)?="[^"]+"', "", xml_text)
-    root = ET.fromstring(cleaned)
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    try:
+        try:
+            import defusedxml.ElementTree as DET  # type: ignore
+
+            root = DET.fromstring(cleaned)
+        except ImportError:
+            root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed XML feed: {exc}") from exc
+
+    # Strip Clark {namespace} URIs in-place so prefixed feeds (<atom:feed>, <dc:creator>) resolve cleanly
+    for elem in root.iter():
+        if isinstance(elem.tag, str) and elem.tag.startswith("{") and "}" in elem.tag:
+            elem.tag = elem.tag.rsplit("}", 1)[1]
 
     feed_type = "rss"
     items: List[Dict[str, str]] = []
@@ -68,7 +85,7 @@ def _parse_feed(xml_text: str) -> Dict[str, Any]:
 
     return {
         "feed_type": feed_type,
-        "feed_title": feed_title,
+        "feed_title": sanitize_url_and_ips(feed_title),
         "item_count": len(items),
         "items": items,
     }
@@ -79,33 +96,26 @@ def execute_rss_atom_feed_monitor(
     is_file: bool = False,
     output_path: Optional[str] = None,
     max_items: Optional[int] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Poll RSS/Atom feed and extract latest published articles.
+    """Poll RSS/Atom feed and extract latest published articles."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if max_items is not None and (isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1):
+        raise ValueError("max_items must be a positive integer.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
 
-    Args:
-        target: Target URL or XML file path.
-        is_file: Treat target as local file path.
-        output_path: Optional path to save parsed JSON alert list.
-        max_items: Cap on the number of latest items returned.
-
-    Returns:
-        Structured feed payload dictionary.
-    """
     if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(f"Feed file not found: {target}")
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            xml_text = f.read()
+        xml_text = read_safe_local_bytes(target, label="feed file").decode("utf-8-sig", errors="replace").lstrip("\ufeff")
     else:
-        import urllib.request
-        safe_url = validate_external_http_url(target)
-        req = urllib.request.Request(
+        safe_url = validate_external_http_url(target, allow_internal=allow_internal)
+        xml_text = safe_fetch_bytes(
             safe_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
-        )
-        tls_ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=15, context=tls_ctx) as resp:
-            xml_text = resp.read().decode("utf-8", errors="replace")
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
+        ).decode("utf-8-sig", errors="replace").lstrip("\ufeff")
 
     feed_data = _parse_feed(xml_text)
     feed_data["feed_title"] = sanitize_url_and_ips(str(feed_data.get("feed_title", "")))
@@ -120,9 +130,12 @@ def execute_rss_atom_feed_monitor(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
@@ -154,7 +167,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Polled {feed['feed_type'].upper()} feed '{feed['feed_title']}': {feed['item_count']} items found")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

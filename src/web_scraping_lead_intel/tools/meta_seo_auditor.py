@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import html as html_lib
 import json
 import os
 import re
-import ssl
 import sys
-import urllib.request
 from typing import Any, Dict, List, Optional
 
 from web_scraping_lead_intel.tools._privacy import (
-    make_safe_redirect_handler,
+    atomic_write_text,
+    read_safe_local_bytes,
+    safe_fetch_bytes,
     sanitize_url_and_ips,
     validate_external_http_url,
+    validate_safe_output_path,
 )
 
 
@@ -70,12 +72,12 @@ def _detect_heading_skips(html: str) -> List[str]:
 def _audit_seo_metadata(html: str) -> Dict[str, Any]:
     """Inspect SEO critical HTML tags, JSON-LD, language/RTL readiness, and security posture."""
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
-    title = title_match.group(1).strip() if title_match else ""
+    title = html_lib.unescape(title_match.group(1).strip()) if title_match else ""
 
     html_open_match = re.search(r"<html\b([^>]*)>", html, flags=re.IGNORECASE)
     html_attrs = html_open_match.group(1) if html_open_match else ""
-    lang_match = re.search(r'\blang=[\'"]([^\'"]+)[\'"]', html_attrs, flags=re.IGNORECASE)
-    dir_match = re.search(r'\bdir=[\'"]([^\'"]+)[\'"]', html_attrs, flags=re.IGNORECASE)
+    lang_match = re.search(r'\blang\s*=\s*[\'"]([^\'"]+)[\'"]', html_attrs, flags=re.IGNORECASE)
+    dir_match = re.search(r'\bdir\s*=\s*[\'"]([^\'"]+)[\'"]', html_attrs, flags=re.IGNORECASE)
     html_lang = lang_match.group(1).strip() if lang_match else ""
     html_dir = dir_match.group(1).strip().lower() if dir_match else ""
 
@@ -85,11 +87,11 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
     twitter_tags: Dict[str, str] = {}
 
     for tag in meta_tags:
-        name_match = re.search(r'(?:name|property)=[\'"]([^\'"]+)[\'"]', tag, flags=re.IGNORECASE)
-        content_match = re.search(r'content=[\'"]([^\'"]*)[\'"]', tag, flags=re.IGNORECASE)
+        name_match = re.search(r'(?:^|\s)(?:name|property)\s*=\s*[\'"]([^\'"]+)[\'"]', tag, flags=re.IGNORECASE)
+        content_match = re.search(r'(?:^|\s)content\s*=\s*[\'"]([^\'"]*)[\'"]', tag, flags=re.IGNORECASE)
         if name_match and content_match:
             k = name_match.group(1).lower().strip()
-            v = content_match.group(1).strip()
+            v = html_lib.unescape(content_match.group(1).strip())
             if k.startswith("og:"):
                 og_tags[k] = v
             elif k.startswith("twitter:"):
@@ -97,19 +99,31 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
             else:
                 metas[k] = v
 
-    canonical_links = re.findall(r"<link\b[^>]*\brel=['\"]canonical['\"][^>]*>", html, flags=re.IGNORECASE)
+    canonical_links = re.findall(r"<link\b[^>]*\brel\s*=\s*['\"]canonical['\"][^>]*>", html, flags=re.IGNORECASE)
     canonical_count = len(canonical_links)
-    canon_match = re.search(r'<link[^>]+rel=[\'"]canonical[\'"][^>]+href=[\'"]([^\'"]+)[\'"]', html, flags=re.IGNORECASE)
+    canon_match = re.search(r'<link[^>]+rel\s*=\s*[\'"]canonical[\'"][^>]+href\s*=\s*[\'"]([^\'"]+)[\'"]', html, flags=re.IGNORECASE)
     if not canon_match:
-        canon_match = re.search(r'<link[^>]+href=[\'"]([^\'"]+)[\'"][^>]+rel=[\'"]canonical[\'"]', html, flags=re.IGNORECASE)
-    canonical = canon_match.group(1).strip() if canon_match else ""
+        canon_match = re.search(r'<link[^>]+href\s*=\s*[\'"]([^\'"]+)[\'"][^>]+rel\s*=\s*[\'"]canonical[\'"]', html, flags=re.IGNORECASE)
+    canonical = html_lib.unescape(canon_match.group(1).strip()) if canon_match else ""
 
-    h1_count = len(re.findall(r"<h1[^>]*>.*?</h1>", html, flags=re.IGNORECASE | re.DOTALL))
+    hreflang_links: List[Dict[str, str]] = []
+    for link_attrs in re.findall(r"<link\b([^>]+)>", html, flags=re.IGNORECASE):
+        if re.search(r'(?:^|\s)rel\s*=\s*[\'"]alternate[\'"]', link_attrs, flags=re.IGNORECASE):
+            hl_match = re.search(r'(?:^|\s)hreflang\s*=\s*[\'"]([^\'"]+)[\'"]', link_attrs, flags=re.IGNORECASE)
+            hr_match = re.search(r'(?:^|\s)href\s*=\s*[\'"]([^\'"]+)[\'"]', link_attrs, flags=re.IGNORECASE)
+            if hl_match and hr_match:
+                hreflang_links.append({
+                    "hreflang": hl_match.group(1).strip().lower(),
+                    "href": html_lib.unescape(hr_match.group(1).strip()),
+                })
+
+    h1_bodies = re.findall(r"<h1[^>]*>(.*?)</h1>", html, flags=re.IGNORECASE | re.DOTALL)
+    h1_count = sum(1 for body in h1_bodies if re.sub(r"<[^>]+>", "", html_lib.unescape(body)).strip())
     h2_count = len(re.findall(r"<h2[^>]*>.*?</h2>", html, flags=re.IGNORECASE | re.DOTALL))
     heading_skips = _detect_heading_skips(html)
 
     img_tags = re.findall(r"<img\s+([^>]+)>", html, flags=re.IGNORECASE)
-    imgs_without_alt = sum(1 for img in img_tags if "alt=" not in img.lower())
+    imgs_without_alt = sum(1 for img in img_tags if not re.search(r'(?:^|\s)alt\s*=', img, flags=re.IGNORECASE))
 
     json_ld_blocks = re.findall(
         r'<script[^>]+type=[\'"]application/ld\+json[\'"][^>]*>(.*?)</script>',
@@ -132,7 +146,7 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
             json_ld_invalid_count += 1
 
     visible_html = re.sub(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", " ", html, flags=re.IGNORECASE | re.DOTALL)
-    visible_text_norm = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", visible_html)).lower()
+    visible_text_norm = re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", visible_html))).lower()
     json_ld_unmirrored: List[str] = []
     seen_claims = set()
     for claim in json_ld_claims:
@@ -145,7 +159,9 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
     unsafe_blank_links = 0
     for a_match in re.finditer(r"<a\s+([^>]+)>", html, flags=re.IGNORECASE):
         attrs = a_match.group(1).lower()
-        if "_blank" in attrs and "noopener" not in attrs and "noreferrer" not in attrs:
+        if re.search(r'\btarget\s*=\s*[\'"]?_blank\b', attrs) and not re.search(
+            r'\brel\s*=\s*[\'"][^\'"]*\b(?:noopener|noreferrer)\b', attrs
+        ):
             unsafe_blank_links += 1
 
     viewport_present = "viewport" in metas
@@ -172,7 +188,10 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
     if not canonical:
         score -= 10
         issues.append("Missing rel=canonical link")
-    elif canonical_count > 1:
+    elif not canonical.lower().startswith(("http://", "https://")):
+        score -= 5
+        issues.append("Canonical link should be an absolute http(s) URL")
+    if canonical_count > 1:
         score -= 8
         issues.append(f"Duplicate rel=canonical links detected ({canonical_count}); keep one canonical URL")
 
@@ -198,6 +217,9 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
     if not html_lang:
         score -= 3
         issues.append("Missing lang attribute on <html> element")
+    elif html_lang.lower().split("-", 1)[0] == "ar" and html_dir != "rtl":
+        score -= 3
+        issues.append(f"Arabic language page (lang='{html_lang}') missing dir='rtl' on <html> element")
 
     if not viewport_present:
         score -= 3
@@ -229,6 +251,7 @@ def _audit_seo_metadata(html: str) -> Dict[str, Any]:
         "description_length": len(description),
         "canonical": canonical,
         "canonical_count": canonical_count,
+        "hreflang_links": hreflang_links,
         "html_lang": html_lang,
         "html_dir": html_dir,
         "viewport_present": viewport_present,
@@ -254,25 +277,21 @@ def execute_meta_seo_auditor(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate on-page technical SEO elements from URL or HTML file."""
-    if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(f"Local file not found: {target}")
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read()
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
+    if is_file or ("://" not in target and os.path.lexists(target)):
+        html_text = read_safe_local_bytes(target, label="local file").decode("utf-8", errors="replace")
         safe_target = sanitize_url_and_ips(target)
     else:
         validated_url = validate_external_http_url(target, allow_internal=allow_internal)
-        ctx = ssl.create_default_context()
-        req = urllib.request.Request(
+        html_text = safe_fetch_bytes(
             validated_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadIntel/1.0"},
-        )
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx),
-            make_safe_redirect_handler(allow_internal=allow_internal),
-        )
-        with opener.open(req, timeout=15) as resp:
-            html_text = resp.read().decode("utf-8", errors="replace")
+            timeout=15.0,
+            allow_internal=allow_internal,
+            max_bytes=2 * 1024 * 1024,
+        ).decode("utf-8", errors="replace")
         safe_target = sanitize_url_and_ips(validated_url)
 
     audit_data = _audit_seo_metadata(html_text)
@@ -284,9 +303,12 @@ def execute_meta_seo_auditor(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
@@ -307,14 +329,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     """CLI entry point for standalone execution."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_meta_seo_auditor(
-        target=args.target,
-        is_file=args.file,
-        output_path=args.output,
-        allow_internal=args.allow_internal,
-    )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    try:
+        res = execute_meta_seo_auditor(
+            target=args.target,
+            is_file=args.file,
+            output_path=args.output,
+            allow_internal=args.allow_internal,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":

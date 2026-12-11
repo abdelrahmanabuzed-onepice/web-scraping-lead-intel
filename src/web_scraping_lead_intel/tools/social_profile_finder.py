@@ -10,7 +10,13 @@ import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
-from web_scraping_lead_intel.tools._privacy import safe_fetch_bytes, sanitize_url_and_ips
+from web_scraping_lead_intel.tools._privacy import (
+    atomic_write_text,
+    read_safe_local_bytes,
+    safe_fetch_bytes,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 PLATFORM_PATTERNS = {
     "linkedin": re.compile(r"https?://(?:www\.)?linkedin\.com/(?:company|in)/[a-zA-Z0-9_-]+", re.I),
@@ -54,11 +60,12 @@ def execute_social_profile_finder(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Discover company social network profiles linked across SSRF-guarded URL or HTML file."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, label="output_path")
     if is_file or os.path.isfile(target):
-        if not os.path.isfile(target):
-            raise FileNotFoundError(sanitize_url_and_ips(f"Target file not found: {target}"))
-        with open(target, mode="r", encoding="utf-8", errors="replace") as f:
-            html_text = f.read(4 * 1024 * 1024)
+        html_text = read_safe_local_bytes(target, label="target file").decode("utf-8", errors="replace")
         base_url = "http://localhost/"
     else:
         raw_bytes = safe_fetch_bytes(
@@ -81,9 +88,12 @@ def execute_social_profile_finder(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(
+            output_path,
+            json.dumps(result, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="",
+        )
 
     return result
 
